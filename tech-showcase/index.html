@@ -121,6 +121,16 @@
     border-radius: 4px;
     font-size: .9em;
   }
+  details.day .body h4 {
+    margin: 18px 0 8px;
+    font-size: .78rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 1.2px;
+    color: #669db3;
+  }
+  details.day .body ul { margin: 0 0 6px; padding-left: 20px; }
+  details.day .body li { margin-bottom: 6px; }
   footer { text-align: center; color: #8a939c; font-size: .85rem; padding: 0 20px 40px; }
   footer a { color: #669db3; }
 </style>
@@ -135,13 +145,268 @@
   <nav class="dates">
     <h3>Browse by date</h3>
     <!-- DATE-INDEX: newest first. New date chips are inserted directly below this line. -->
-    <a href="#2026-12-03">Dec 3, 2026</a>
+    <a href="#2026-12-04">Dec 4 · Memory pool</a>
+    <a href="#2026-12-03-pubsub">Dec 3 · Pub-sub</a>
+    <a href="#2026-12-03">Dec 3 · False sharing</a>
+    <a href="#2026-12-02">Dec 2 · Scheduler</a>
+    <a href="#2026-12-01">Dec 1 · Circular buffer</a>
   </nav>
 
   <div id="days">
   <!-- DAYS: newest first. New day sections are inserted directly below this line. -->
 
-  <details class="day" id="2026-12-03" open>
+  <details class="day" id="2026-12-04" open>
+    <summary><span class="date">Fri · Dec 4, 2026</span><span class="topic">Memory pool with an intrusive free list</span><span class="chev">›</span></summary>
+    <div class="body">
+      <p>Allocates one contiguous block up front and carves it into fixed-size blocks. Free blocks are threaded into a singly linked list whose next pointers are stored <em>inside the free blocks themselves</em> — so <code>allocate()</code> and <code>deallocate()</code> are both O(1) pointer swaps with zero bookkeeping memory.</p>
+      <pre><code>#include &lt;iostream&gt;
+#include &lt;cstddef&gt;
+#include &lt;algorithm&gt;
+
+class SimpleMemoryPool {
+private:
+    struct Node {
+        Node* next;
+    };
+
+    char* m_pool;
+    Node* m_free_list;
+    size_t m_block_size;
+    size_t m_num_blocks;
+
+public:
+    SimpleMemoryPool(size_t block_size, size_t num_blocks)
+        : m_block_size(std::max(block_size, sizeof(Node))),
+          m_num_blocks(num_blocks)
+    {
+        // 1. Allocate a single contiguous block of raw memory
+        m_pool = new char[m_block_size * m_num_blocks];
+
+        // 2. Link all blocks together into a free list
+        m_free_list = reinterpret_cast&lt;Node*&gt;(m_pool);
+        Node* current = m_free_list;
+
+        for (size_t i = 0; i &lt; m_num_blocks - 1; ++i) {
+            Node* next_node = reinterpret_cast&lt;Node*&gt;(m_pool + (i + 1) * m_block_size);
+            current-&gt;next = next_node;
+            current = next_node;
+        }
+        current-&gt;next = nullptr;
+    }
+
+    ~SimpleMemoryPool() {
+        delete[] m_pool;
+    }
+
+    // Prevent copying
+    SimpleMemoryPool(const SimpleMemoryPool&amp;) = delete;
+    SimpleMemoryPool&amp; operator=(const SimpleMemoryPool&amp;) = delete;
+
+    // O(1) Allocation
+    void* allocate() {
+        if (!m_free_list) {
+            return nullptr; // Out of memory
+        }
+        Node* node = m_free_list;
+        m_free_list = m_free_list-&gt;next;
+        return node;
+    }
+
+    // O(1) Deallocation
+    void deallocate(void* ptr) {
+        if (!ptr) return;
+
+        Node* node = static_cast&lt;Node*&gt;(ptr);
+        node-&gt;next = m_free_list;
+        m_free_list = node;
+    }
+};</code></pre>
+      <h4>Caveats</h4>
+      <ul>
+      <li><code>num_blocks == 0</code> underflows: the linking loop runs while <code>i &lt; num_blocks - 1</code>, and for an unsigned count that bound wraps to a huge number — the constructor writes through memory it doesn't own. Guard it.</li>
+      <li>Block size is rounded up to <code>sizeof(Node)</code> but not to any alignment boundary. The pool base from <code>new char[]</code> is aligned, but if block size isn't a multiple of the alignment, every block after the first drifts out of alignment. Round up to a multiple of <code>alignof(std::max_align_t)</code>.</li>
+      <li><code>deallocate()</code> trusts its input completely: a double free or a foreign pointer creates a cycle in the free list, and the same block gets handed out twice. Debug builds should validate pointers.</li>
+      <li>Not thread-safe: <code>allocate()</code> / <code>deallocate()</code> race on the free-list head. Add a lock, or give each thread its own pool.</li>
+      <li>The pool hands out raw memory — no constructors or destructors run. Callers must placement-new their objects, and forgetting is an easy source of undefined behavior.</li>
+      <li>Exhaustion returns <code>nullptr</code> by design, so every caller has to check, every time.</li>
+      </ul>
+      <h4>Key takeaways</h4>
+      <ul>
+      <li>An intrusive free list stores the metadata inside the free blocks themselves — zero per-block overhead, and the allocator's own data has perfect locality.</li>
+      <li>One up-front allocation means no fragmentation from the general-purpose allocator and flat, predictable allocation latency — which is why pools show up on hot paths.</li>
+      <li>Enforce a minimum block size of <code>sizeof(void*)</code>: a free block must at least be able to hold its own next pointer.</li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="day" id="2026-12-03-pubsub">
+    <summary><span class="date">Thu · Dec 3, 2026</span><span class="topic">Asynchronous pub-sub channel</span><span class="chev">›</span></summary>
+    <div class="body">
+      <p>Publishers drop events into a queue and return immediately. A single dispatcher thread pops events, snapshots the channel's subscribers under a lock, and invokes their callbacks — keeping subscriber code off the publisher's thread and letting slow consumers lag behind without blocking producers.</p>
+      <pre><code>#include &lt;iostream&gt;
+#include &lt;string&gt;
+#include &lt;unordered_map&gt;
+#include &lt;vector&gt;
+#include &lt;functional&gt;
+#include &lt;thread&gt;
+#include &lt;queue&gt;
+#include &lt;mutex&gt;
+#include &lt;condition_variable&gt;
+#include &lt;future&gt;
+
+template &lt;typename MessageType&gt;
+class AsyncPubSubChannel {
+public:
+    using Callback = std::function&lt;void(const MessageType&amp;)&gt;;
+    using SubscriptionId = std::size_t;
+
+    AsyncPubSubChannel() : stop_(false) {
+        // Start the background worker thread for event loop dispatching
+        worker_ = std::thread(&amp;AsyncPubSubChannel::processQueue, this);
+    }
+
+    ~AsyncPubSubChannel() {
+        {
+            std::lock_guard&lt;std::mutex&gt; lock(queue_mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+    // Subscribe to a specific channel
+    SubscriptionId subscribe(const std::string&amp; channel, Callback callback) {
+        std::lock_guard&lt;std::mutex&gt; lock(subscribers_mutex_);
+        SubscriptionId id = next_id_++;
+        subscribers_[channel].push_back({id, callback});
+        return id;
+    }
+
+    // Unsubscribe using the ID returned upon subscription
+    bool unsubscribe(const std::string&amp; channel, SubscriptionId id) {
+        std::lock_guard&lt;std::mutex&gt; lock(subscribers_mutex_);
+        auto it = subscribers_.find(channel);
+        if (it == subscribers_.end()) return false;
+
+        auto&amp; list = it-&gt;second;
+        for (auto listIt = list.begin(); listIt != list.end(); ++listIt) {
+            if (listIt-&gt;id == id) {
+                list.erase(listIt);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Non-blocking publish: pushes message to queue and returns immediately
+    void publish(const std::string&amp; channel, const MessageType&amp; message) {
+        {
+            std::lock_guard&lt;std::mutex&gt; lock(queue_mutex_);
+            event_queue_.push({channel, message});
+        }
+        cv_.notify_one();
+    }
+
+private:
+    struct Subscriber {
+        SubscriptionId id;
+        Callback callback;
+    };
+
+    struct Event {
+        std::string channel;
+        MessageType message;
+    };
+
+    // Background loop processing queued events
+    void processQueue() {
+        while (true) {
+            Event event;
+            {
+                std::unique_lock&lt;std::mutex&gt; lock(queue_mutex_);
+                cv_.wait(lock, [this] { return stop_ || !event_queue_.empty(); });
+
+                if (stop_ &amp;&amp; event_queue_.empty()) return;
+
+                event = std::move(event_queue_.front());
+                event_queue_.pop();
+            }
+
+            // Dispatch callbacks asynchronously on separate thread-pool tasks
+            std::vector&lt;Callback&gt; callbacks_to_run;
+            {
+                std::lock_guard&lt;std::mutex&gt; lock(subscribers_mutex_);
+                auto it = subscribers_.find(event.channel);
+                if (it != subscribers_.end()) {
+                    for (const auto&amp; sub : it-&gt;second) {
+                        callbacks_to_run.push_back(sub.callback);
+                    }
+                }
+            }
+
+            for (const auto&amp; cb : callbacks_to_run) {
+                // Execute each callback without blocking the event worker
+                std::async(std::launch::async, cb, event.message);
+            }
+        }
+    }
+
+    std::unordered_map&lt;std::string, std::vector&lt;Subscriber&gt;&gt; subscribers_;
+    SubscriptionId next_id_{1};
+    std::mutex subscribers_mutex_;
+
+    std::queue&lt;Event&gt; event_queue_;
+    std::mutex queue_mutex_;
+    std::condition_variable cv_;
+    std::thread worker_;
+    bool stop_;
+};
+
+// Example Usage
+int main() {
+    AsyncPubSubChannel&lt;std::string&gt; bus;
+
+    bus.subscribe(&quot;sports&quot;, [](const std::string&amp; msg) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200)); // Simulate work
+        std::cout &lt;&lt; &quot;[Sports Sub 1] Processed on thread &quot;
+                  &lt;&lt; std::this_thread::get_id() &lt;&lt; &quot;: &quot; &lt;&lt; msg &lt;&lt; &#x27;\n&#x27;;
+    });
+
+    bus.subscribe(&quot;sports&quot;, [](const std::string&amp; msg) {
+        std::cout &lt;&lt; &quot;[Sports Sub 2] Processed on thread &quot;
+                  &lt;&lt; std::this_thread::get_id() &lt;&lt; &quot;: &quot; &lt;&lt; msg &lt;&lt; &#x27;\n&#x27;;
+    });
+
+    // Main thread publishes without blocking
+    std::cout &lt;&lt; &quot;[Main] Publishing to &#x27;sports&#x27;...&quot; &lt;&lt; std::endl;
+    bus.publish(&quot;sports&quot;, &quot;Touchdown scored!&quot;);
+    std::cout &lt;&lt; &quot;[Main] Publish returned immediately.&quot; &lt;&lt; std::endl;
+
+    // Allow time for asynchronous execution before main exits
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    return 0;
+}</code></pre>
+      <h4>Caveats</h4>
+      <ul>
+      <li>The fire-and-forget <code>std::async</code> is a trap: the returned future is destroyed at the end of the statement, and a future from <code>launch::async</code> <em>blocks in its destructor</em> until the task finishes. So the dispatcher actually waits for each callback to complete — the dispatch is not as asynchronous as it looks. A real thread pool (or storing the futures) is the fix.</li>
+      <li>The event queue is unbounded: publishers that outpace subscribers grow memory without limit. Real systems cap it and pick a policy — block, drop oldest, or drop newest.</li>
+      <li>Enqueue order per channel is FIFO, but because callbacks run concurrently, their completion order is not guaranteed.</li>
+      <li>Exceptions thrown inside a callback disappear into a future nobody reads — failures are silent.</li>
+      <li>On shutdown the dispatcher drains whatever is left in the queue before exiting: polite, but slow callbacks can delay exit.</li>
+      </ul>
+      <h4>Key takeaways</h4>
+      <ul>
+      <li>Queue + dispatcher thread is the standard decoupling: publish stays cheap and non-blocking, and all delivery policy lives in one place.</li>
+      <li>Snapshot the subscriber list under the lock, then invoke callbacks outside it — an unsubscribe during delivery can't corrupt an in-flight dispatch.</li>
+      <li>Never fire-and-forget <code>std::async</code>: its future's blocking destructor makes it synchronous in disguise.</li>
+      <li>&quot;Asynchronous&quot; is not a complete design — state your backpressure and ordering guarantees explicitly.</li>
+      </ul>
+    </div>
+  </details>
+
+<details class="day" id="2026-12-03">
     <summary><span class="date">Thu · Dec 3, 2026</span><span class="topic">False sharing</span><span class="chev">›</span></summary>
     <div class="body">
       <p>CPUs don't move memory byte by byte — they move it in <strong>cache lines</strong>, typically 64 bytes. If two threads keep updating two <em>different</em> variables that happen to sit on the same cache line, the line keeps bouncing between their cores. Nobody is sharing data, yet performance falls off a cliff. That's false sharing.</p>
@@ -160,6 +425,236 @@ PaddedCounter a, b;  // now on separate lines — no more fighting</code></pre>
     </div>
   </details>
 
+  <details class="day" id="2026-12-02">
+    <summary><span class="date">Wed · Dec 2, 2026</span><span class="topic">Periodic callback scheduler</span><span class="chev">›</span></summary>
+    <div class="body">
+      <p>Runs callbacks at set intervals on a single worker thread. Tasks live in a min-heap ordered by next run time; the worker sleeps with <code>wait_until</code> on the heap top, runs whatever is due, and pushes it back with a fresh deadline. Cancellation is lazy — <code>deschedule()</code> only records the id in a set.</p>
+      <pre><code>#include &lt;iostream&gt;
+#include &lt;chrono&gt;
+#include &lt;thread&gt;
+#include &lt;mutex&gt;
+#include &lt;condition_variable&gt;
+#include &lt;queue&gt;
+#include &lt;unordered_set&gt;
+#include &lt;functional&gt;
+
+class Scheduler {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    Scheduler() : worker_(&amp;Scheduler::run, this) {}
+
+    ~Scheduler() {
+        {
+            std::lock_guard&lt;std::mutex&gt; lock(mutex_);
+            running_ = false;
+        }
+        cv_.notify_one();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    int schedule(std::chrono::milliseconds interval, std::function&lt;void()&gt; cb) {
+        std::lock_guard&lt;std::mutex&gt; lock(mutex_);
+        int id = ++next_id_;
+        pq_.push({Clock::now() + interval, interval, cb, id});
+        cv_.notify_one();
+        return id;
+    }
+
+    void deschedule(int id) {
+        std::lock_guard&lt;std::mutex&gt; lock(mutex_);
+        cancelled_.insert(id);
+    }
+
+private:
+    struct Task {
+        Clock::time_point next;
+        std::chrono::milliseconds interval;
+        std::function&lt;void()&gt; cb;
+        int id;
+
+        // Min-heap comparator (earliest time at top)
+        bool operator&gt;(const Task&amp; other) const { return next &gt; other.next; }
+    };
+
+    void run() {
+        std::unique_lock&lt;std::mutex&gt; lock(mutex_);
+        while (running_) {
+            if (pq_.empty()) {
+                cv_.wait(lock, [this] { return !running_ || !pq_.empty(); });
+            } else {
+                auto top = pq_.top();
+
+                // Skip cancelled tasks lazily
+                if (cancelled_.count(top.id)) {
+                    pq_.pop();
+                    cancelled_.erase(top.id);
+                    continue;
+                }
+
+                if (cv_.wait_until(lock, top.next) == std::cv_status::timeout) {
+                    pq_.pop();
+
+                    // Run callback outside lock
+                    lock.unlock();
+                    top.cb();
+                    lock.lock();
+
+                    // Reschedule for periodic execution
+                    top.next = Clock::now() + top.interval;
+                    pq_.push(top);
+                }
+            }
+        }
+    }
+
+    int next_id_ = 0;
+    bool running_ = true;
+    std::priority_queue&lt;Task, std::vector&lt;Task&gt;, std::greater&lt;Task&gt;&gt; pq_;
+    std::unordered_set&lt;int&gt; cancelled_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::thread worker_;
+};</code></pre>
+      <h4>Caveats</h4>
+      <ul>
+      <li>It is fixed-<em>delay</em>, not fixed-<em>rate</em>: the next run is scheduled as <code>now + interval</code> after the callback returns, so the real period is interval + callback duration and the schedule drifts. For fixed-rate, advance the stored deadline (<code>next += interval</code>) and decide what to do about missed beats.</li>
+      <li>One worker thread means head-of-line blocking: a single slow callback delays every task queued behind it.</li>
+      <li>If a callback throws, the exception escapes the worker loop and terminates the program — production code wraps the call in try/catch.</li>
+      <li>Cancelling a task that is currently executing doesn't stop that run, and the task is still rescheduled once; the cancellation only bites when that next occurrence reaches the top of the heap.</li>
+      <li>Cancelled ids are erased only when they surface at the top of the heap, so cancelling a long-interval task leaves its id in the set for a long time — a slow, bounded leak.</li>
+      </ul>
+      <h4>Key takeaways</h4>
+      <ul>
+      <li>A priority queue plus <code>condition_variable::wait_until</code> is the canonical timer-queue pattern — no polling, no busy-waiting.</li>
+      <li>Lazy deletion (a cancelled-id set) beats trying to remove arbitrary elements from the middle of a heap.</li>
+      <li>Run callbacks with the lock released — otherwise nobody can schedule or cancel during a callback, and a callback that schedules a task would deadlock.</li>
+      <li>Use <code>steady_clock</code> for intervals: it is monotonic, so wall-clock adjustments can't break the schedule.</li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="day" id="2026-12-01">
+    <summary><span class="date">Tue · Dec 1, 2026</span><span class="topic">Thread-safe circular buffer</span><span class="chev">›</span></summary>
+    <div class="body">
+      <p>A fixed-capacity ring buffer for producer–consumer handoff. <code>push()</code> and <code>pop()</code> block on condition variables while the buffer is full or empty; <code>try_push()</code> / <code>try_pop()</code> return immediately. One mutex guards all state, with two condition variables — <em>not_full</em> and <em>not_empty</em> — so producers and consumers sleep on separate wait queues.</p>
+      <pre><code>#include &lt;mutex&gt;
+#include &lt;condition_variable&gt;
+#include &lt;vector&gt;
+#include &lt;cstddef&gt;
+#include &lt;utility&gt;
+#include &lt;optional&gt;
+
+template &lt;typename T&gt;
+class ThreadSafeCircularBuffer {
+private:
+    std::vector&lt;T&gt; buffer_;
+    const std::size_t capacity_;
+    std::size_t head_ = 0; // Index for next pop
+    std::size_t tail_ = 0; // Index for next push
+    std::size_t size_ = 0; // Current count of elements
+
+    mutable std::mutex mtx_;
+    std::condition_variable cv_not_full_;
+    std::condition_variable cv_not_empty_;
+
+public:
+    explicit ThreadSafeCircularBuffer(std::size_t capacity)
+        : buffer_(capacity), capacity_(capacity) {}
+
+    // Disable copy/move semantics to prevent concurrency hazards
+    ThreadSafeCircularBuffer(const ThreadSafeCircularBuffer&amp;) = delete;
+    ThreadSafeCircularBuffer&amp; operator=(const ThreadSafeCircularBuffer&amp;) = delete;
+
+    // Blocking Push (Producer)
+    void push(T item) {
+        std::unique_lock&lt;std::mutex&gt; lock(mtx_);
+        // Wait until there is space in the buffer
+        cv_not_full_.wait(lock, [this] { return size_ &lt; capacity_; });
+
+        buffer_[tail_] = std::move(item);
+        tail_ = (tail_ + 1) % capacity_;
+        ++size_;
+
+        // Unlock before notifying to reduce lock contention on the woken thread
+        lock.unlock();
+        cv_not_empty_.notify_one();
+    }
+
+    // Blocking Pop (Consumer)
+    T pop() {
+        std::unique_lock&lt;std::mutex&gt; lock(mtx_);
+        // Wait until there is data available
+        cv_not_empty_.wait(lock, [this] { return size_ &gt; 0; });
+
+        T item = std::move(buffer_[head_]);
+        head_ = (head_ + 1) % capacity_;
+        --size_;
+
+        lock.unlock();
+        cv_not_full_.notify_one();
+        return item;
+    }
+
+    // Non-blocking try_push (returns immediately if full)
+    bool try_push(T item) {
+        std::unique_lock&lt;std::mutex&gt; lock(mtx_);
+        if (size_ == capacity_) {
+            return false;
+        }
+
+        buffer_[tail_] = std::move(item);
+        tail_ = (tail_ + 1) % capacity_;
+        ++size_;
+
+        lock.unlock();
+        cv_not_empty_.notify_one();
+        return true;
+    }
+
+    // Non-blocking try_pop (returns std::nullopt if empty)
+    std::optional&lt;T&gt; try_pop() {
+        std::unique_lock&lt;std::mutex&gt; lock(mtx_);
+        if (size_ == 0) {
+            return std::nullopt;
+        }
+
+        T item = std::move(buffer_[head_]);
+        head_ = (head_ + 1) % capacity_;
+        --size_;
+
+        lock.unlock();
+        cv_not_full_.notify_one();
+        return item;
+    }
+
+    std::size_t size() const {
+        std::lock_guard&lt;std::mutex&gt; lock(mtx_);
+        return size_;
+    }
+
+    bool empty() const {
+        std::lock_guard&lt;std::mutex&gt; lock(mtx_);
+        return size_ == 0;
+    }
+};</code></pre>
+      <h4>Caveats</h4>
+      <ul>
+      <li>Capacity must be at least 1. With capacity 0 the buffer can never accept an element — <code>push()</code> blocks forever, <code>try_push()</code> always fails, and the modulo-by-capacity arithmetic has no valid meaning. Validate it in the constructor.</li>
+      <li><code>pop()</code> move-constructs the value out of its slot but never clears the slot; the moved-from object sits there until overwritten. Fine for most types, but don't rely on slots being empty.</li>
+      <li><code>head_</code>, <code>tail_</code> and <code>size_</code> are all touched under the same mutex, so they share a cache line that bounces between producer and consumer cores — the false sharing problem (see Dec 3) applies to the control variables themselves. Padding them apart is a real optimization here.</li>
+      <li>There is no shutdown path: a thread blocked in <code>push()</code> or <code>pop()</code> waits forever. Production versions add a <code>close()</code> flag that wakes all waiters.</li>
+      <li>Correct, but not lock-free: every operation serializes on the mutex. Under heavy contention, a lock-free SPSC/MPMC ring buffer is the next step up.</li>
+      </ul>
+      <h4>Key takeaways</h4>
+      <ul>
+      <li>Always wait on a condition variable with a predicate — it absorbs spurious wakeups for free.</li>
+      <li>An explicit <code>size_</code> counter is what distinguishes full from empty when <code>head_ == tail_</code>; the alternative is wasting one slot.</li>
+      <li>Unlock before <code>notify_one()</code> so the woken thread doesn't immediately block on the mutex you still hold.</li>
+      <li>Delete the copy operations — a copied mutex / condition-variable pair is a bug waiting to happen.</li>
+      </ul>
+    </div>
+  </details>
   </div>
 </main>
 <footer>© Akshay Tondak · <a href="/">tondakshay.github.io</a></footer>
