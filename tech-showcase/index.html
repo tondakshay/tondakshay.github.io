@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/icon.svg">
+<title>Tech Showcase • Akshay Tondak</title>
+<meta name="description" content="Tech Showcase by Akshay Tondak — one short C++ concept a day, with examples. Performance, concurrency, and the hardware underneath.">
+<link href="https://fonts.googleapis.com/css2?family=Montserrat:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;1,400&display=swap" rel="stylesheet">
+<style>
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: 'Montserrat', sans-serif;
+    background: #f4f7f9;
+    color: #2b2f36;
+    line-height: 1.65;
+  }
+  header {
+    background: #494e55;
+    color: #fff;
+    padding: 56px 20px 44px;
+    text-align: center;
+  }
+  header h1 { margin: 0 0 6px; font-size: 2.2rem; font-weight: 800; letter-spacing: .5px; }
+  header h1 .accent { color: #669db3; }
+  header p { margin: 0 auto; max-width: 620px; color: #d3e3e9; font-weight: 300; }
+  header a.home {
+    display: inline-block;
+    margin-top: 18px;
+    color: #fff;
+    text-decoration: none;
+    border: 1px solid #669db3;
+    padding: 6px 16px;
+    border-radius: 20px;
+    font-size: .85rem;
+    transition: background .2s;
+  }
+  header a.home:hover { background: #669db3; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 60px; }
+
+  /* Clickable date index */
+  .dates { margin-bottom: 28px; }
+  .dates h3 {
+    margin: 0 0 10px;
+    font-size: .8rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+    color: #669db3;
+  }
+  .dates a {
+    display: inline-block;
+    margin: 0 8px 8px 0;
+    padding: 6px 14px;
+    background: #fff;
+    color: #3c4148;
+    border: 1px solid #d3e3e9;
+    border-radius: 20px;
+    font-size: .85rem;
+    font-weight: 600;
+    text-decoration: none;
+    transition: all .2s;
+  }
+  .dates a:hover { background: #669db3; border-color: #669db3; color: #fff; }
+
+  /* One collapsible section per day */
+  details.day {
+    background: #fff;
+    border-radius: 8px;
+    box-shadow: 0 2px 10px rgba(60, 65, 72, .10);
+    margin-bottom: 22px;
+    overflow: hidden;
+  }
+  details.day > summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 18px 24px;
+    background: #3c4148;
+    color: #fff;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px 14px;
+  }
+  details.day > summary::-webkit-details-marker { display: none; }
+  details.day > summary .date {
+    color: #d49561;
+    font-size: .82rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+  }
+  details.day > summary .topic { font-size: 1.15rem; font-weight: 700; }
+  details.day > summary .chev { margin-left: auto; color: #669db3; font-weight: 700; transition: transform .2s; }
+  details.day[open ] > summary .chev { transform: rotate(90deg); }
+  details.day .body { padding: 24px 28px 26px; }
+  details.day .body p { margin: 0 0 14px; }
+  details.day .body p:last-child { margin-bottom: 0; }
+  .takeaway {
+    border-left: 4px solid #669db3;
+    background: #eef4f7;
+    padding: 10px 14px;
+    border-radius: 0 6px 6px 0;
+  }
+  pre {
+    background: #3c4148;
+    color: #f1f1f1;
+    padding: 16px 18px;
+    border-radius: 6px;
+    overflow-x: auto;
+    font-size: .88rem;
+    line-height: 1.55;
+  }
+  code { font-family: 'Menlo', 'Consolas', monospace; }
+  p code, li code {
+    background: #eef4f7;
+    color: #3c4148;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: .9em;
+  }
+  footer { text-align: center; color: #8a939c; font-size: .85rem; padding: 0 20px 40px; }
+  footer a { color: #669db3; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Tech <span class="accent">Showcase</span></h1>
+  <p>One short C++ concept a day, with examples — mostly performance, concurrency, and the hardware underneath.</p>
+  <a class="home" href="/">← back to home</a>
+</header>
+<main>
+  <nav class="dates">
+    <h3>Browse by date</h3>
+    <!-- DATE-INDEX: newest first. New date chips are inserted directly below this line. -->
+    <a href="#2026-12-03">Dec 3, 2026</a>
+  </nav>
+
+  <div id="days">
+  <!-- DAYS: newest first. New day sections are inserted directly below this line. -->
+
+  <details class="day" id="2026-12-03" open>
+    <summary><span class="date">Thu · Dec 3, 2026</span><span class="topic">False sharing</span><span class="chev">›</span></summary>
+    <div class="body">
+      <p>CPUs don't move memory byte by byte — they move it in <strong>cache lines</strong>, typically 64 bytes. If two threads keep updating two <em>different</em> variables that happen to sit on the same cache line, the line keeps bouncing between their cores. Nobody is sharing data, yet performance falls off a cliff. That's false sharing.</p>
+      <pre><code>struct Counters {
+    long a;  // thread 1 hammers this
+    long b;  // thread 2 hammers this — same cache line as a!
+};</code></pre>
+      <p>The fix is to give each hot variable its own cache line, by padding or aligning:</p>
+      <pre><code>struct alignas(64) PaddedCounter {
+    long value;
+    char padding[64 - sizeof(long)];  // claim the whole line
+};
+PaddedCounter a, b;  // now on separate lines — no more fighting</code></pre>
+      <p>Since C++17 you don't have to hardcode 64: <code>std::hardware_destructive_interference_size</code> (in <code>&lt;new&gt;</code>) gives you the line size the compiler targets.</p>
+      <p class="takeaway"><strong>Takeaway:</strong> layout is a performance feature. When per-thread data underperforms for no obvious reason, check whether unrelated hot fields are sharing a cache line.</p>
+    </div>
+  </details>
+
+  </div>
+</main>
+<footer>© Akshay Tondak · <a href="/">tondakshay.github.io</a></footer>
+<script>
+  // Clicking a date chip opens that day's section and scrolls to it.
+  document.querySelectorAll('.dates a').forEach(function (a) {
+    a.addEventListener('click', function () {
+      var day = document.querySelector(a.getAttribute('href'));
+      if (day) day.open = true;
+    });
+  });
+</script>
+</body>
+</html>
