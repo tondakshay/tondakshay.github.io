@@ -147,7 +147,6 @@
     <!-- DATE-INDEX: newest first. New date chips are inserted directly below this line. -->
     <a href="#2026-12-04">Dec 4 · Memory pool</a>
     <a href="#2026-12-03-pubsub">Dec 3 · Pub-sub</a>
-    <a href="#2026-12-03">Dec 3 · False sharing</a>
     <a href="#2026-12-02">Dec 2 · Scheduler</a>
     <a href="#2026-12-01">Dec 1 · Circular buffer</a>
   </nav>
@@ -158,7 +157,7 @@
   <details class="day" id="2026-12-04" open>
     <summary><span class="date">Fri · Dec 4, 2026</span><span class="topic">Memory pool with an intrusive free list</span><span class="chev">›</span></summary>
     <div class="body">
-      <p>Allocates one contiguous block up front and carves it into fixed-size blocks. Free blocks are threaded into a singly linked list whose next pointers are stored <em>inside the free blocks themselves</em> — so <code>allocate()</code> and <code>deallocate()</code> are both O(1) pointer swaps with zero bookkeeping memory.</p>
+      <p>This pool grabs one big chunk of memory up front and chops it into equal blocks. The free blocks are linked into a list — and here's the neat part: each free block stores the pointer to the next one inside itself. So allocating and freeing are both just a couple of pointer moves: O(1), with no extra bookkeeping memory at all.</p>
       <pre><code>#include &lt;iostream&gt;
 #include &lt;cstddef&gt;
 #include &lt;algorithm&gt;
@@ -223,18 +222,18 @@ public:
 };</code></pre>
       <h4>Caveats</h4>
       <ul>
-      <li><code>num_blocks == 0</code> underflows: the linking loop runs while <code>i &lt; num_blocks - 1</code>, and for an unsigned count that bound wraps to a huge number — the constructor writes through memory it doesn't own. Guard it.</li>
-      <li>Block size is rounded up to <code>sizeof(Node)</code> but not to any alignment boundary. The pool base from <code>new char[]</code> is aligned, but if block size isn't a multiple of the alignment, every block after the first drifts out of alignment. Round up to a multiple of <code>alignof(std::max_align_t)</code>.</li>
-      <li><code>deallocate()</code> trusts its input completely: a double free or a foreign pointer creates a cycle in the free list, and the same block gets handed out twice. Debug builds should validate pointers.</li>
-      <li>Not thread-safe: <code>allocate()</code> / <code>deallocate()</code> race on the free-list head. Add a lock, or give each thread its own pool.</li>
-      <li>The pool hands out raw memory — no constructors or destructors run. Callers must placement-new their objects, and forgetting is an easy source of undefined behavior.</li>
-      <li>Exhaustion returns <code>nullptr</code> by design, so every caller has to check, every time.</li>
+      <li>Never pass <code>num_blocks = 0</code>. The setup loop counts up to <code>num_blocks - 1</code>, and since that's an unsigned number, 0 − 1 wraps around to an enormous value — the constructor then writes all over memory it doesn't own. Check it.</li>
+      <li>The block size is rounded up enough to hold a pointer, but not to any alignment boundary. The chunk itself starts out aligned, but if the block size isn't a multiple of the alignment, every block after the first sits slightly off. Round the block size up to a multiple of <code>alignof(std::max_align_t)</code>.</li>
+      <li><code>deallocate()</code> believes whatever pointer you hand it. Free the same block twice, or pass in a pointer that never came from this pool, and the free list gets a loop in it — the same block can then be handed out twice. Validating pointers in debug builds is worth it.</li>
+      <li>It's not thread-safe. Two threads allocating at the same time race on the head of the free list. Either add a lock or give each thread its own pool.</li>
+      <li>You get raw memory back — no constructors run, and nothing is destroyed when you free. If you're storing objects, that means placement new and a manual destructor call, and forgetting either one is undefined behavior.</li>
+      <li>When the pool runs dry it returns <code>nullptr</code>. That's a fine policy, but it means every caller has to check, every single time.</li>
       </ul>
       <h4>Key takeaways</h4>
       <ul>
-      <li>An intrusive free list stores the metadata inside the free blocks themselves — zero per-block overhead, and the allocator's own data has perfect locality.</li>
-      <li>One up-front allocation means no fragmentation from the general-purpose allocator and flat, predictable allocation latency — which is why pools show up on hot paths.</li>
-      <li>Enforce a minimum block size of <code>sizeof(void*)</code>: a free block must at least be able to hold its own next pointer.</li>
+      <li>Storing the free list inside the free blocks costs zero extra memory, and the allocator's own data is always right where it's needed.</li>
+      <li>One big allocation up front means no fragmentation and no surprises from the system allocator later. Allocation takes the same tiny amount of time, every time — which is exactly why pools turn up in hot paths.</li>
+      <li>A free block must be at least big enough to hold a pointer, because that's where its “next” lives. That's where the minimum block size of <code>sizeof(void*)</code> comes from.</li>
       </ul>
     </div>
   </details>
@@ -242,7 +241,7 @@ public:
   <details class="day" id="2026-12-03-pubsub">
     <summary><span class="date">Thu · Dec 3, 2026</span><span class="topic">Asynchronous pub-sub channel</span><span class="chev">›</span></summary>
     <div class="body">
-      <p>Publishers drop events into a queue and return immediately. A single dispatcher thread pops events, snapshots the channel's subscribers under a lock, and invokes their callbacks — keeping subscriber code off the publisher's thread and letting slow consumers lag behind without blocking producers.</p>
+      <p>Publishers throw events into a queue and get on with their day. One dispatcher thread takes events off the queue, grabs the list of subscribers for that channel, and calls them. Publishers never run subscriber code, and a slow subscriber doesn't slow down publishing.</p>
       <pre><code>#include &lt;iostream&gt;
 #include &lt;string&gt;
 #include &lt;unordered_map&gt;
@@ -390,45 +389,26 @@ int main() {
 }</code></pre>
       <h4>Caveats</h4>
       <ul>
-      <li>The fire-and-forget <code>std::async</code> is a trap: the returned future is destroyed at the end of the statement, and a future from <code>launch::async</code> <em>blocks in its destructor</em> until the task finishes. So the dispatcher actually waits for each callback to complete — the dispatch is not as asynchronous as it looks. A real thread pool (or storing the futures) is the fix.</li>
-      <li>The event queue is unbounded: publishers that outpace subscribers grow memory without limit. Real systems cap it and pick a policy — block, drop oldest, or drop newest.</li>
-      <li>Enqueue order per channel is FIFO, but because callbacks run concurrently, their completion order is not guaranteed.</li>
-      <li>Exceptions thrown inside a callback disappear into a future nobody reads — failures are silent.</li>
-      <li>On shutdown the dispatcher drains whatever is left in the queue before exiting: polite, but slow callbacks can delay exit.</li>
+      <li>Watch out for the <code>std::async</code> calls — they're not as async as they look. The future it returns is destroyed right away, and a future from <code>launch::async</code> waits in its destructor until the task is done. So the dispatcher actually sits and waits for each callback to finish. If you want real fire-and-forget, use a thread pool.</li>
+      <li>The queue has no size limit. If publishers are faster than subscribers, it just keeps growing until you run out of memory. Real systems pick a limit and a rule: block the publisher, drop the oldest, or drop the newest.</li>
+      <li>Events go in first-in-first-out, but since callbacks run at the same time on different threads, they can finish in any order.</li>
+      <li>If a callback throws, nobody finds out — the exception lands in a future that nobody reads.</li>
+      <li>On shutdown, the dispatcher finishes whatever is left in the queue before it exits. That's polite, but slow callbacks will keep your program alive longer than you might expect.</li>
       </ul>
       <h4>Key takeaways</h4>
       <ul>
-      <li>Queue + dispatcher thread is the standard decoupling: publish stays cheap and non-blocking, and all delivery policy lives in one place.</li>
-      <li>Snapshot the subscriber list under the lock, then invoke callbacks outside it — an unsubscribe during delivery can't corrupt an in-flight dispatch.</li>
-      <li>Never fire-and-forget <code>std::async</code>: its future's blocking destructor makes it synchronous in disguise.</li>
-      <li>&quot;Asynchronous&quot; is not a complete design — state your backpressure and ordering guarantees explicitly.</li>
+      <li>A queue plus one dispatcher thread is the classic way to decouple publishers from subscribers. Publishing stays cheap, and all the delivery logic lives in one place.</li>
+      <li>Copy the subscriber list while holding the lock, then make the calls after you've let go of it. That way, unsubscribing mid-delivery can't break anything.</li>
+      <li>Never treat <code>std::async</code> as fire-and-forget. Its future blocks when it's destroyed, so it quietly turns into synchronous code.</li>
+      <li>“Async” by itself isn't a design. Write down your limits and your ordering promises.</li>
       </ul>
-    </div>
-  </details>
-
-<details class="day" id="2026-12-03">
-    <summary><span class="date">Thu · Dec 3, 2026</span><span class="topic">False sharing</span><span class="chev">›</span></summary>
-    <div class="body">
-      <p>CPUs don't move memory byte by byte — they move it in <strong>cache lines</strong>, typically 64 bytes. If two threads keep updating two <em>different</em> variables that happen to sit on the same cache line, the line keeps bouncing between their cores. Nobody is sharing data, yet performance falls off a cliff. That's false sharing.</p>
-      <pre><code>struct Counters {
-    long a;  // thread 1 hammers this
-    long b;  // thread 2 hammers this — same cache line as a!
-};</code></pre>
-      <p>The fix is to give each hot variable its own cache line, by padding or aligning:</p>
-      <pre><code>struct alignas(64) PaddedCounter {
-    long value;
-    char padding[64 - sizeof(long)];  // claim the whole line
-};
-PaddedCounter a, b;  // now on separate lines — no more fighting</code></pre>
-      <p>Since C++17 you don't have to hardcode 64: <code>std::hardware_destructive_interference_size</code> (in <code>&lt;new&gt;</code>) gives you the line size the compiler targets.</p>
-      <p class="takeaway"><strong>Takeaway:</strong> layout is a performance feature. When per-thread data underperforms for no obvious reason, check whether unrelated hot fields are sharing a cache line.</p>
     </div>
   </details>
 
   <details class="day" id="2026-12-02">
     <summary><span class="date">Wed · Dec 2, 2026</span><span class="topic">Periodic callback scheduler</span><span class="chev">›</span></summary>
     <div class="body">
-      <p>Runs callbacks at set intervals on a single worker thread. Tasks live in a min-heap ordered by next run time; the worker sleeps with <code>wait_until</code> on the heap top, runs whatever is due, and pushes it back with a fresh deadline. Cancellation is lazy — <code>deschedule()</code> only records the id in a set.</p>
+      <p>This class runs your callbacks over and over at set intervals, all on one background thread. Tasks sit in a min-heap sorted by when they run next. The worker sleeps until the top task is due, runs it, and puts it back with a new deadline. Cancelling is lazy: <code>deschedule()</code> just writes the id down, and the task gets dropped when it reaches the top of the heap.</p>
       <pre><code>#include &lt;iostream&gt;
 #include &lt;chrono&gt;
 #include &lt;thread&gt;
@@ -518,18 +498,18 @@ private:
 };</code></pre>
       <h4>Caveats</h4>
       <ul>
-      <li>It is fixed-<em>delay</em>, not fixed-<em>rate</em>: the next run is scheduled as <code>now + interval</code> after the callback returns, so the real period is interval + callback duration and the schedule drifts. For fixed-rate, advance the stored deadline (<code>next += interval</code>) and decide what to do about missed beats.</li>
-      <li>One worker thread means head-of-line blocking: a single slow callback delays every task queued behind it.</li>
-      <li>If a callback throws, the exception escapes the worker loop and terminates the program — production code wraps the call in try/catch.</li>
-      <li>Cancelling a task that is currently executing doesn't stop that run, and the task is still rescheduled once; the cancellation only bites when that next occurrence reaches the top of the heap.</li>
-      <li>Cancelled ids are erased only when they surface at the top of the heap, so cancelling a long-interval task leaves its id in the set for a long time — a slow, bounded leak.</li>
+      <li>It's fixed-delay, not fixed-rate. The next run is set to “now + interval” after the callback finishes, so the real gap between runs is the interval plus however long the callback took — and over time it drifts. If you need things to fire on a steady beat, keep adding the interval to the old deadline instead, and decide what to do when you fall behind.</li>
+      <li>One worker thread means one slow callback holds up everything behind it.</li>
+      <li>If a callback throws, the exception escapes the worker loop and kills the program. Wrap the call in try/catch in real code.</li>
+      <li>Cancelling a task while it's running doesn't stop that run. It still gets rescheduled once, and the cancellation only takes effect when that next run reaches the top of the heap.</li>
+      <li>A cancelled id is only cleaned up when its task reaches the top. Cancel a task with a one-hour interval and its id sits in the set for up to an hour. Harmless, but worth knowing.</li>
       </ul>
       <h4>Key takeaways</h4>
       <ul>
-      <li>A priority queue plus <code>condition_variable::wait_until</code> is the canonical timer-queue pattern — no polling, no busy-waiting.</li>
-      <li>Lazy deletion (a cancelled-id set) beats trying to remove arbitrary elements from the middle of a heap.</li>
-      <li>Run callbacks with the lock released — otherwise nobody can schedule or cancel during a callback, and a callback that schedules a task would deadlock.</li>
-      <li>Use <code>steady_clock</code> for intervals: it is monotonic, so wall-clock adjustments can't break the schedule.</li>
+      <li>A priority queue plus <code>wait_until</code> is the standard way to build a timer. No polling, no busy-waiting.</li>
+      <li>Lazy deletion beats digging elements out of the middle of a heap. Just mark the id and skip it later.</li>
+      <li>Always run callbacks without holding the lock. Otherwise nothing can schedule or cancel during a callback — and a callback that tries to schedule something would deadlock.</li>
+      <li>Use <code>steady_clock</code> for anything interval-based. It never jumps around when the system clock gets adjusted.</li>
       </ul>
     </div>
   </details>
@@ -537,7 +517,7 @@ private:
   <details class="day" id="2026-12-01">
     <summary><span class="date">Tue · Dec 1, 2026</span><span class="topic">Thread-safe circular buffer</span><span class="chev">›</span></summary>
     <div class="body">
-      <p>A fixed-capacity ring buffer for producer–consumer handoff. <code>push()</code> and <code>pop()</code> block on condition variables while the buffer is full or empty; <code>try_push()</code> / <code>try_pop()</code> return immediately. One mutex guards all state, with two condition variables — <em>not_full</em> and <em>not_empty</em> — so producers and consumers sleep on separate wait queues.</p>
+      <p>This is a fixed-size ring buffer that lets producer and consumer threads hand work to each other safely. <code>push()</code> and <code>pop()</code> wait when the buffer is full or empty. If you'd rather not wait, <code>try_push()</code> and <code>try_pop()</code> return right away. One mutex protects everything, and there are two condition variables — one for “not full”, one for “not empty” — so producers and consumers sleep in separate queues.</p>
       <pre><code>#include &lt;mutex&gt;
 #include &lt;condition_variable&gt;
 #include &lt;vector&gt;
@@ -640,18 +620,18 @@ public:
 };</code></pre>
       <h4>Caveats</h4>
       <ul>
-      <li>Capacity must be at least 1. With capacity 0 the buffer can never accept an element — <code>push()</code> blocks forever, <code>try_push()</code> always fails, and the modulo-by-capacity arithmetic has no valid meaning. Validate it in the constructor.</li>
-      <li><code>pop()</code> move-constructs the value out of its slot but never clears the slot; the moved-from object sits there until overwritten. Fine for most types, but don't rely on slots being empty.</li>
-      <li><code>head_</code>, <code>tail_</code> and <code>size_</code> are all touched under the same mutex, so they share a cache line that bounces between producer and consumer cores — the false sharing problem (see Dec 3) applies to the control variables themselves. Padding them apart is a real optimization here.</li>
-      <li>There is no shutdown path: a thread blocked in <code>push()</code> or <code>pop()</code> waits forever. Production versions add a <code>close()</code> flag that wakes all waiters.</li>
-      <li>Correct, but not lock-free: every operation serializes on the mutex. Under heavy contention, a lock-free SPSC/MPMC ring buffer is the next step up.</li>
+      <li>Don't build one with capacity 0. It can never hold anything: <code>push()</code> waits forever, <code>try_push()</code> always fails, and the wrap-around math stops making sense. Check the capacity in the constructor.</li>
+      <li><code>pop()</code> moves the value out of its slot but leaves the moved-from object sitting there until something overwrites it. Harmless in practice — just don't assume slots are ever really “empty”.</li>
+      <li><code>head_</code>, <code>tail_</code> and <code>size_</code> all get updated under the same mutex, so they end up sharing a cache line that keeps bouncing between the producer's and the consumer's cores, even though the threads are touching different variables. Padding these counters onto separate cache lines genuinely speeds this class up.</li>
+      <li>There's no way to shut it down. A thread waiting in <code>push()</code> or <code>pop()</code> waits forever, so a real-world version needs a <code>close()</code> flag that wakes everybody up.</li>
+      <li>It's correct, just not lock-free. Every operation queues up on the one mutex. If contention becomes the bottleneck, the next step is a lock-free ring buffer built for your producer/consumer count.</li>
       </ul>
       <h4>Key takeaways</h4>
       <ul>
-      <li>Always wait on a condition variable with a predicate — it absorbs spurious wakeups for free.</li>
-      <li>An explicit <code>size_</code> counter is what distinguishes full from empty when <code>head_ == tail_</code>; the alternative is wasting one slot.</li>
-      <li>Unlock before <code>notify_one()</code> so the woken thread doesn't immediately block on the mutex you still hold.</li>
-      <li>Delete the copy operations — a copied mutex / condition-variable pair is a bug waiting to happen.</li>
+      <li>Always give <code>wait()</code> a predicate. It saves you from spurious wakeups, which do happen.</li>
+      <li>Keeping an explicit <code>size_</code> count is what tells “full” apart from “empty” — when <code>head_</code> equals <code>tail_</code> you can't tell otherwise. (The usual alternative is wasting one slot.)</li>
+      <li>Unlock before you notify. Otherwise the thread you just woke up immediately blocks on the mutex you're still holding.</li>
+      <li>Delete the copy constructor and assignment. Copying a mutex and two condition variables is never what you want.</li>
       </ul>
     </div>
   </details>
