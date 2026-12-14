@@ -145,6 +145,7 @@
   <nav class="dates">
     <h3>Browse by date</h3>
     <!-- DATE-INDEX: newest first. New date chips are inserted directly below this line. -->
+    <a href="#2026-12-13">Dec 13 · DMA engine</a>
     <a href="#2026-12-04">Dec 4 · Memory pool</a>
     <a href="#2026-12-03-pubsub">Dec 3 · Pub-sub</a>
     <a href="#2026-12-02">Dec 2 · Scheduler</a>
@@ -154,7 +155,104 @@
   <div id="days">
   <!-- DAYS: newest first. New day sections are inserted directly below this line. -->
 
-  <details class="day" id="2026-12-04" open>
+  <details class="day" id="2026-12-13" open>
+    <summary><span class="date">Sun · Dec 13, 2026</span><span class="topic">Simple DMA engine with a descriptor queue</span><span class="chev">›</span></summary>
+    <div class="body">
+      <p>DMA — direct memory access — is how hardware moves data without bothering the CPU. The CPU writes a small work order called a descriptor (where from, where to, how many bytes), rings a doorbell, and gets on with its life; the engine does the copying and signals when it is done. This is that idea in miniature: <code>submit()</code> queues descriptors, <code>step()</code> runs one transfer, and a callback plays the role of the completion interrupt.</p>
+      <pre><code>#include &lt;cstddef&gt;
+#include &lt;cstdint&gt;
+#include &lt;cstring&gt;
+#include &lt;functional&gt;
+#include &lt;queue&gt;
+#include &lt;utility&gt;
+#include &lt;vector&gt;
+
+enum class Status { Queued, Running, Done, ErrBounds, ErrAlign };
+
+struct Desc {
+    size_t src_off;
+    size_t dst_off;
+    size_t len;
+    bool irq = false;
+    Status status = Status::Queued;
+};
+
+class SimpleDma {
+public:
+    using DoneCb = std::function&lt;void(size_t id, Status)&gt;;
+
+    SimpleDma(uint8_t* mem, size_t mem_size, size_t align = 4, DoneCb cb = {})
+        : mem_(mem), size_(mem_size), align_(align), on_done_(std::move(cb)) {}
+
+    size_t submit(Desc d) {
+        size_t id = descs_.size();
+        d.status = Status::Queued;
+        descs_.push_back(d);
+        q_.push(id);
+        return id;
+    }
+
+    bool step() {
+        if (q_.empty()) return false;
+        size_t id = q_.front();
+        q_.pop();
+
+        auto&amp; d = descs_[id];
+        if (d.len &gt; size_ || d.src_off &gt; size_ - d.len || d.dst_off &gt; size_ - d.len) {
+            return finish(id, Status::ErrBounds);
+        }
+        if ((d.src_off % align_) != 0 || (d.dst_off % align_) != 0) {
+            return finish(id, Status::ErrAlign);
+        }
+
+        d.status = Status::Running;
+        std::memcpy(mem_ + d.dst_off, mem_ + d.src_off, d.len);
+        return finish(id, Status::Done);
+    }
+
+    void run_all() {
+        while (step()) {}
+    }
+
+    Status status(size_t id) const { return descs_.at(id).status; }
+
+private:
+    bool finish(size_t id, Status s) {
+        descs_[id].status = s;
+        if (on_done_ &amp;&amp; (descs_[id].irq || s != Status::Done)) {
+            on_done_(id, s);
+        }
+        return true;
+    }
+
+    uint8_t* mem_;
+    size_t size_;
+    size_t align_;
+    DoneCb on_done_;
+    std::vector&lt;Desc&gt; descs_;
+    std::queue&lt;size_t&gt; q_;
+};</code></pre>
+      <h4>Caveats</h4>
+      <ul>
+      <li><code>step()</code> is synchronous — the whole <code>memcpy</code> happens inside the call. Real DMA is asynchronous: the transfer runs in the background, in bursts, while the CPU does other work, and nobody may touch the buffers until completion. The interface is the point here; the timing is fake.</li>
+      <li>Overlapping source and destination ranges are not checked, and <code>memcpy</code> with overlap is undefined behavior. A real engine copying forward through overlapping regions smears the data, so either reject overlaps during validation or define what they mean.</li>
+      <li>Alignment is checked on the offsets only, not the length. Plenty of engines also want the length aligned, or handle the unaligned tail with byte enables. Decide which kind yours is.</li>
+      <li>Passing <code>align = 0</code> crashes on the modulo, and the constructor never checks. It should also probably insist on a power of two, since that is what hardware alignment means in practice.</li>
+      <li>The queue is unbounded and <code>submit()</code> never fails. Real hardware has a finite descriptor ring, so submission needs backpressure — a full ring has to be able to say no.</li>
+      <li>Descriptors are never recycled: the vector grows forever and ids are just indices. A ring buffer reuses slots, which is where generation counters come in, so a stale id cannot be confused with a new descriptor that landed in the same slot.</li>
+      <li>The completion callback runs inline, inside <code>step()</code>. Submitting more work from it happens to be safe here because the queue holds ids, not references — but in a real driver that callback is an interrupt handler, so keep it short and defer the actual work.</li>
+      </ul>
+      <h4>Key takeaways</h4>
+      <ul>
+      <li>A descriptor is the whole contract: source, destination, length, flags. The CPU describes the transfer once, and the engine owns it from there.</li>
+      <li>Validate before you touch memory, and write the bounds check so it cannot overflow. <code>len &gt; size || off &gt; size - len</code> never wraps around, unlike <code>off + len &gt; size</code>, which a huge offset can sneak past.</li>
+      <li>Completion needs a signal: a status field you can poll, plus an interrupt-style callback for when polling is too wasteful. Note that errors always signal, even when the descriptor did not ask for an interrupt — silent failure is the one outcome nobody wants.</li>
+      <li>Errors are per-descriptor, not fatal. A bad descriptor gets its status set, the callback fires, and the queue moves on to the next one.</li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="day" id="2026-12-04">
     <summary><span class="date">Fri · Dec 4, 2026</span><span class="topic">Memory pool with an intrusive free list</span><span class="chev">›</span></summary>
     <div class="body">
       <p>This pool grabs one big chunk of memory up front and chops it into equal blocks. The free blocks are linked into a list — and here's the neat part: each free block stores the pointer to the next one inside itself. So allocating and freeing are both just a couple of pointer moves: O(1), with no extra bookkeeping memory at all.</p>
