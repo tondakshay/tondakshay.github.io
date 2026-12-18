@@ -145,6 +145,7 @@
   <nav class="dates">
     <h3>Browse by date</h3>
     <!-- DATE-INDEX: newest first. New date chips are inserted directly below this line. -->
+    <a href="#2026-12-17">Dec 17 · shared_ptr</a>
     <a href="#2026-12-13">Dec 13 · DMA engine</a>
     <a href="#2026-12-04">Dec 4 · Memory pool</a>
     <a href="#2026-12-03-pubsub">Dec 3 · Pub-sub</a>
@@ -155,7 +156,109 @@
   <div id="days">
   <!-- DAYS: newest first. New day sections are inserted directly below this line. -->
 
-  <details class="day" id="2026-12-13" open>
+  <details class="day" id="2026-12-17" open>
+    <summary><span class="date">Thu · Dec 17, 2026</span><span class="topic">shared_ptr from scratch</span><span class="chev">›</span></summary>
+    <div class="body">
+      <p><code>std::shared_ptr</code> lets several owners share one object. A reference counter tracks how many owners exist: copying the pointer bumps the count, destroying a copy drops it, and when it reaches zero the object is deleted. Here is that idea in miniature — a small counter class, and a pointer wrapper that shares it.</p>
+      <pre><code>#include &lt;iostream&gt;
+using namespace std;
+ 
+class counter{
+ 
+ 
+	public:
+	int val;
+	counter() : val(1){}
+ 
+	void operator++(){
+		this-&gt;val++;
+	}
+ 
+	void operator--(int){
+		this-&gt;val--;
+	}
+ 
+};
+ 
+template &lt;typename T&gt;
+class shared_ptr{
+	T* val;
+	counter* count;
+ 
+	public: 
+	shared_ptr(){
+		count = new counter();
+	}
+ 
+	shared_ptr(T* val){
+		this-&gt;val=val;
+		this-&gt;count = new counter();
+	}
+ 
+	shared_ptr(shared_ptr&lt;T&gt;&amp; ptr){
+		this-&gt;val = ptr.val;
+		this-&gt;count = ptr.count;
+	}
+ 
+	shared_ptr(shared_ptr&lt;T&gt;&amp;&amp; val){
+		this-&gt;val = std::move(val.val);
+		this-&gt;count = std::move(val.count);
+	}
+ 
+	~shared_ptr(){
+		(*count)--;
+		if (!count-&gt;val)
+			delete count;
+ 
+	}
+ 
+	T* operator-&gt;(){
+		return val;
+	}
+	T operator*(){
+		return *val;
+	}
+ 
+	void operator=(shared_ptr&lt;T&gt;&amp; ptr){
+		this-&gt;val = ptr.val;
+		this-&gt;count = ptr.count++;
+ 
+	}
+ 
+ 
+};
+ 
+int main() {
+	// your code goes here
+	int v = 10;
+ 
+	shared_ptr&lt;int&gt; ptr(&amp;v);
+	cout&lt;&lt;*ptr&lt;&lt;endl;
+	shared_ptr&lt;int&gt; ptr2(ptr);
+	cout&lt;&lt;*ptr2&lt;&lt;endl;
+	return 0;
+}</code></pre>
+      <h4>Caveats</h4>
+      <ul>
+      <li>The copy constructor never increments the counter. Two owners share a count of 1, so the first destructor deletes the counter and the second one decrements freed memory — AddressSanitizer flags this exact program as a heap-use-after-free on exit. Every copy must do <code>++(*count)</code>.</li>
+      <li>The managed object is never deleted; the destructor frees only the counter. That leak is also the only reason <code>main()</code> can wrap a stack variable — a correct version deletes the object at zero, so it needs heap objects (or a custom deleter).</li>
+      <li>Copy assignment does <code>this-&gt;count = ptr.count++</code> — that increments the <em>pointer</em>, not the count, leaving <code>ptr</code> pointing past its counter. It also never releases the ownership being overwritten, and has no self-assignment guard.</li>
+      <li>The move constructor does not null out the source, so the moved-from object still decrements the counter when it is destroyed. A move should transfer ownership and leave the source empty.</li>
+      <li>The default constructor leaves the pointer uninitialized; dereferencing it is undefined behavior. A real <code>shared_ptr</code> starts out null, and checking it is safe.</li>
+      <li><code>operator*</code> returns a copy of the object, not a reference, so <code>*ptr = x</code> would not compile. And the copy constructor takes a non-const reference, so copying from a const object or a temporary fails too.</li>
+      <li>It is not thread-safe. In the real <code>std::shared_ptr</code> the count updates are atomic, which is what makes copying and destroying from different threads safe (the object itself still needs its own synchronization).</li>
+      </ul>
+      <h4>Key takeaways</h4>
+      <ul>
+      <li>Shared ownership means one counter, shared by every copy.</li>
+      <li>Every copy increments, every destruction decrements; zero deletes.</li>
+      <li>A move transfers ownership without touching the count.</li>
+      <li>The real one makes the count atomic — this version is single-threaded only.</li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="day" id="2026-12-13">
     <summary><span class="date">Sun · Dec 13, 2026</span><span class="topic">Simple DMA engine with a descriptor queue</span><span class="chev">›</span></summary>
     <div class="body">
       <p>DMA — direct memory access — is how hardware moves data without bothering the CPU. The CPU writes a small work order called a descriptor (where from, where to, how many bytes), rings a doorbell, and gets on with its life; the engine does the copying and signals when it is done. This is that idea in miniature: <code>submit()</code> queues descriptors, <code>step()</code> runs one transfer, and a callback plays the role of the completion interrupt.</p>
@@ -244,10 +347,10 @@ private:
       </ul>
       <h4>Key takeaways</h4>
       <ul>
-      <li>A descriptor is the whole contract: source, destination, length, flags. The CPU describes the transfer once, and the engine owns it from there.</li>
-      <li>Validate before you touch memory, and write the bounds check so it cannot overflow. <code>len &gt; size || off &gt; size - len</code> never wraps around, unlike <code>off + len &gt; size</code>, which a huge offset can sneak past.</li>
-      <li>Completion needs a signal: a status field you can poll, plus an interrupt-style callback for when polling is too wasteful. Note that errors always signal, even when the descriptor did not ask for an interrupt — silent failure is the one outcome nobody wants.</li>
-      <li>Errors are per-descriptor, not fatal. A bad descriptor gets its status set, the callback fires, and the queue moves on to the next one.</li>
+      <li>A descriptor is the whole contract: source, destination, length, flags.</li>
+      <li>Bounds-check so it cannot overflow: <code>len &gt; size || off &gt; size - len</code>.</li>
+      <li>Completion is a status to poll plus an interrupt-style callback; errors always signal.</li>
+      <li>Errors are per-descriptor, not fatal — the queue moves on.</li>
       </ul>
     </div>
   </details>
@@ -329,9 +432,9 @@ public:
       </ul>
       <h4>Key takeaways</h4>
       <ul>
-      <li>Storing the free list inside the free blocks costs zero extra memory, and the allocator's own data is always right where it's needed.</li>
-      <li>One big allocation up front means no fragmentation and no surprises from the system allocator later. Allocation takes the same tiny amount of time, every time — which is exactly why pools turn up in hot paths.</li>
-      <li>A free block must be at least big enough to hold a pointer, because that's where its “next” lives. That's where the minimum block size of <code>sizeof(void*)</code> comes from.</li>
+      <li>Free list stored inside the free blocks: O(1), zero extra memory.</li>
+      <li>One big allocation up front means no fragmentation and predictable timing.</li>
+      <li>A free block must hold a pointer, so the minimum block size is <code>sizeof(void*)</code>.</li>
       </ul>
     </div>
   </details>
@@ -495,10 +598,10 @@ int main() {
       </ul>
       <h4>Key takeaways</h4>
       <ul>
-      <li>A queue plus one dispatcher thread is the classic way to decouple publishers from subscribers. Publishing stays cheap, and all the delivery logic lives in one place.</li>
-      <li>Copy the subscriber list while holding the lock, then make the calls after you've let go of it. That way, unsubscribing mid-delivery can't break anything.</li>
-      <li>Never treat <code>std::async</code> as fire-and-forget. Its future blocks when it's destroyed, so it quietly turns into synchronous code.</li>
-      <li>“Async” by itself isn't a design. Write down your limits and your ordering promises.</li>
+      <li>A queue plus one dispatcher thread decouples publishers from subscribers.</li>
+      <li>Copy the subscriber list under the lock; make the calls after releasing it.</li>
+      <li><code>std::async</code> is not fire-and-forget — its future blocks when destroyed.</li>
+      <li>“Async” needs stated limits and ordering promises.</li>
       </ul>
     </div>
   </details>
@@ -604,10 +707,10 @@ private:
       </ul>
       <h4>Key takeaways</h4>
       <ul>
-      <li>A priority queue plus <code>wait_until</code> is the standard way to build a timer. No polling, no busy-waiting.</li>
-      <li>Lazy deletion beats digging elements out of the middle of a heap. Just mark the id and skip it later.</li>
-      <li>Always run callbacks without holding the lock. Otherwise nothing can schedule or cancel during a callback — and a callback that tries to schedule something would deadlock.</li>
-      <li>Use <code>steady_clock</code> for anything interval-based. It never jumps around when the system clock gets adjusted.</li>
+      <li>A priority queue plus <code>wait_until</code>: no polling, no busy-waiting.</li>
+      <li>Lazy deletion beats digging into a heap — mark the id, skip it later.</li>
+      <li>Run callbacks without holding the lock, or scheduling deadlocks.</li>
+      <li><code>steady_clock</code> for intervals; it never jumps with clock adjustments.</li>
       </ul>
     </div>
   </details>
@@ -726,10 +829,10 @@ public:
       </ul>
       <h4>Key takeaways</h4>
       <ul>
-      <li>Always give <code>wait()</code> a predicate. It saves you from spurious wakeups, which do happen.</li>
-      <li>Keeping an explicit <code>size_</code> count is what tells “full” apart from “empty” — when <code>head_</code> equals <code>tail_</code> you can't tell otherwise. (The usual alternative is wasting one slot.)</li>
-      <li>Unlock before you notify. Otherwise the thread you just woke up immediately blocks on the mutex you're still holding.</li>
-      <li>Delete the copy constructor and assignment. Copying a mutex and two condition variables is never what you want.</li>
+      <li>Always wait with a predicate — spurious wakeups happen.</li>
+      <li>An explicit size count tells “full” from “empty” when head equals tail.</li>
+      <li>Unlock before you notify, or the woken thread blocks on you.</li>
+      <li>Delete the copy operations; copying a mutex is never what you want.</li>
       </ul>
     </div>
   </details>
